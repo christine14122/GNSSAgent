@@ -1,0 +1,17 @@
+# GNSSAgent / CCU
+service_name: GNSSAgent
+process_name: "GNSSAgent-CCU"
+enabled: true
+
+# 同服务仲裁时数值大者优先。本机启动按 start_priority 从小到大排序。
+priority: 130
+start_priority: 30
+start_delay_ms: 0
+scripts:
+  start: start.sh
+  stop: stop.sh
+
+# Scheduler Web 反向代理预留地址。配置此项不会启动 HTTP 服务。
+web:
+  port: 18023
+  path: /gnssagent/
