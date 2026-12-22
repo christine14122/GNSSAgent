@@ -1,6 +1,8 @@
 /.worktrees/
 /_Simple/
-/release/
+/release/*
+!/release/.gitkeep
+/build/dist/GNSSAgent-*
 /res/.go*/
 /res/*.zip
 /res/*.tar.gz
