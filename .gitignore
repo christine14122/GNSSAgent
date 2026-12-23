@@ -2,6 +2,9 @@
 /_Simple/
 /release/*
 !/release/.gitkeep
+/bin/**
+!/bin/linux_x64/
+!/bin/linux_x64/.gitkeep
 /build/dist/install/*/GNSSAgent-CCU
 /build/dist/GNSSAgent-*
 /res/.go*/

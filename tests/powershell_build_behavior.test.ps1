@@ -5,10 +5,20 @@ $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ("gnssagent-powershell-bui
 $fixtureDirectory = Join-Path $temporaryRoot "project\build\powershell"
 $fakeBin = Join-Path $temporaryRoot "fake-bin"
 $fakeLog = Join-Path $temporaryRoot "fake-go.log"
+$resources = Join-Path $temporaryRoot "project\build\dist\install\CCU"
+$package = Join-Path $temporaryRoot "project\bin\linux_x64"
+$release = Join-Path $temporaryRoot "project\release"
 
-New-Item -ItemType Directory -Force -Path $fixtureDirectory, $fakeBin | Out-Null
+New-Item -ItemType Directory -Force -Path $fixtureDirectory, $fakeBin, $resources, $package, $release | Out-Null
 Copy-Item -LiteralPath (Join-Path $sourceDirectory "build.ps1") -Destination $fixtureDirectory
 Copy-Item -LiteralPath (Join-Path $sourceDirectory "build-hf.ps1") -Destination $fixtureDirectory
+foreach ($file in "start.sh", "stop.sh", "teds_meta.yaml") {
+    Copy-Item -LiteralPath (Join-Path $projectRoot "build\dist\install\CCU\$file") -Destination $resources
+}
+New-Item -ItemType File -Path (Join-Path $package ".gitkeep"), (Join-Path $release "existing.dat") | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $package "previous package") | Out-Null
+New-Item -ItemType File -Path (Join-Path $package "previous package\.gitkeep"), (Join-Path $package ".stale") | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $package "release-link") -Target $release | Out-Null
 
 @'
 @echo off
@@ -27,6 +37,10 @@ if "%1"=="build" (
 )
 if "%FAKE_GO_FAIL%"=="%1" exit /b 1
 if "%FAKE_GO_FAIL%"=="smallradio" if "%1"=="build" if "%GOARCH%"=="mipsle" exit /b 1
+if "%1"=="build" (
+  if not "%5"=="-o" exit /b 2
+  echo %GOOS%-%GOARCH%>"%~6"
+)
 exit /b 0
 '@ | Set-Content -LiteralPath (Join-Path $fakeBin "go.cmd") -Encoding ASCII
 
@@ -35,6 +49,17 @@ function Assert-Equal {
     if ($Actual -ne $Expected) {
         throw "$Message. Expected '$Expected', got '$Actual'"
     }
+}
+
+function Assert-CcuPackage {
+    $names = (Get-ChildItem -LiteralPath $package -Force | Sort-Object Name).Name -join ','
+    Assert-Equal $names ".gitkeep,GNSSAgent-CCU,start.sh,stop.sh" "Incorrect CCU package contents"
+    Assert-Equal (Get-Content -LiteralPath (Join-Path $package "GNSSAgent-CCU")) "linux-amd64" "Incorrect CCU target"
+    foreach ($file in "start.sh", "stop.sh") {
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $package $file))) ([IO.File]::ReadAllText((Join-Path $resources $file))) "Wrong $file"
+    }
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $resources "teds_meta.yaml")) $true "Source metadata removed"
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $release "existing.dat")) $true "Other releases removed"
 }
 
 function Invoke-ExpectedFailure {
@@ -69,14 +94,56 @@ try {
     $env:FAKE_GO_FAIL = ""
     $env:GOMIPS = "caller-sentinel"
     & (Join-Path $fixtureDirectory "build.ps1")
-    Assert-Equal (Test-Path -LiteralPath (Join-Path $temporaryRoot "project\release")) $true "Default output directory is not release"
-    Assert-Equal (Test-Path -LiteralPath (Join-Path $temporaryRoot "project\build\dist")) $false "Build created the legacy output directory"
+    Assert-CcuPackage
+    foreach ($device in "MultibandRadio", "MultibandHandheld", "SmallRadio") {
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $release "GNSSAgent-$device")) $true "Missing $device in release"
+    }
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $release "GNSSAgent-CCU")) $false "CCU leaked into release"
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $temporaryRoot "project\build\dist\GNSSAgent-CCU")) $false "Build used the legacy output directory"
     $calls = @(Get-Content -LiteralPath $fakeLog)
     Assert-Equal $calls.Count 5 "Ordinary system Go did not run test plus four builds exactly once"
     Assert-Equal (@($calls | Where-Object { $_ -eq "test" }).Count) 1 "Ordinary tests were not run once"
     Assert-Equal (@($calls | Where-Object { $_ -eq "build" }).Count) 3 "Ordinary builds were not run once each"
     Assert-Equal (@($calls | Where-Object { $_ -eq "smallradio:hardfloat" }).Count) 1 "SmallRadio did not build once with hard-float MIPS"
     Assert-Equal $env:GOMIPS "caller-sentinel" "Ordinary build did not restore the caller GOMIPS value"
+
+    Clear-Content -LiteralPath $fakeLog
+    $env:FAKE_GO_FAIL = "build"
+    Invoke-ExpectedFailure {
+        & (Join-Path $fixtureDirectory "build.ps1") -CcuOnly
+    } "GNSSAgent-CCU cross-compilation failed"
+    Assert-Equal ((Get-ChildItem -LiteralPath $package -Force).Name -join ',') ".gitkeep" "Stale CCU output survived failed compilation"
+
+    Clear-Content -LiteralPath $fakeLog
+    $env:FAKE_GO_FAIL = ""
+    $batch = Join-Path $temporaryRoot "project\build\build_linux.bat"
+    Copy-Item -LiteralPath (Join-Path $projectRoot "build\build_linux.bat") -Destination $batch
+    & $batch
+    Assert-Equal $LASTEXITCODE 0 "CCU batch failed"
+    Assert-Equal ((Get-Content -LiteralPath $fakeLog) -join ',') "test,build" "CCU batch built other targets"
+    Assert-CcuPackage
+
+    $custom = Join-Path $temporaryRoot "custom output"
+    New-Item -ItemType Directory -Path $custom | Out-Null
+    New-Item -ItemType File -Path (Join-Path $custom "existing.dat"), (Join-Path $package "existing.dat") | Out-Null
+    & (Join-Path $fixtureDirectory "build.ps1") -OutputDirectory $custom
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $custom "existing.dat")) $true "Custom directory was cleared"
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $custom "GNSSAgent-CCU")) $true "Custom CCU destination changed"
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $package "existing.dat")) $true "Custom build touched default CCU directory"
+
+    foreach ($alias in "bin", "bin\linux_x64") {
+        Clear-Content -LiteralPath $fakeLog
+        $probe = Join-Path $temporaryRoot ("linked-" + $alias.Replace('\','-'))
+        Copy-Item -LiteralPath (Join-Path $temporaryRoot "project\build") -Destination (Join-Path $probe "build") -Recurse
+        $link = Join-Path $probe $alias
+        New-Item -ItemType Directory -Path (Split-Path $link -Parent) -Force | Out-Null
+        New-Item -ItemType Junction -Path $link -Target $release | Out-Null
+        Invoke-ExpectedFailure {
+            & (Join-Path $probe "build\powershell\build.ps1") -CcuOnly
+        } "Refusing to clean a linked output path"
+        Assert-Equal (Get-Item -LiteralPath $fakeLog).Length 0 "Linked output triggered tests or compilation"
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $release "existing.dat")) $true "Linked output changed another release"
+    }
 
     Clear-Content -LiteralPath $fakeLog
     $env:FAKE_GO_FAIL = "build"

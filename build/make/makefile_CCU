@@ -11,7 +11,6 @@ endif
 
 MAKE_DIR := $(dir $(abspath $(MAKEFILE_PATH)))
 PROJECT_ROOT := $(abspath $(MAKE_DIR)/../..)
-DIST_DIR := $(PROJECT_ROOT)/release
 .DEFAULT_GOAL := all
 .PHONY: all ccu clean install
 
@@ -23,6 +22,6 @@ ccu:
 
 clean:
 
-	rm -f "$(DIST_DIR)/GNSSAgent-CCU"
+	sh "$(PROJECT_ROOT)/build/ccu_package.sh" clean
 
 install:

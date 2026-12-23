@@ -1,5 +1,6 @@
 param(
-    [string]$OutputDirectory = "release"
+    [string]$OutputDirectory = "release",
+    [switch]$CcuOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,7 +15,39 @@ if ([IO.Path]::IsPathRooted($OutputDirectory)) {
 } else {
     $outputRoot = Join-Path $projectRoot $OutputDirectory
 }
-New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
+# Explicit output paths retain the original flat binary export. Never clear a caller-supplied directory.
+$packageCcu = -not $PSBoundParameters.ContainsKey("OutputDirectory")
+$ccuOutput = $outputRoot
+if ($packageCcu) {
+    $binRoot = Join-Path $projectRoot "bin"
+    $ccuOutput = Join-Path $binRoot "linux_x64"
+    $resources = Join-Path $projectRoot "build\dist\install\CCU"
+    $scripts = foreach ($name in "start.sh", "stop.sh") {
+        $file = Get-Item -LiteralPath (Join-Path $resources $name) -Force
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Invalid deployment script: $file"
+        }
+        $file
+    }
+}
+if (-not $CcuOnly -or -not $packageCcu) {
+    New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
+}
+
+# Delete nested junctions as links, without visiting their targets on Windows PowerShell.
+function Clear-CcuOutput {
+    param([IO.DirectoryInfo]$Directory, [switch]$KeepMarker)
+    foreach ($item in $Directory.GetFileSystemInfos()) {
+        if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            if ($item -is [IO.DirectoryInfo]) {
+                Clear-CcuOutput -Directory $item
+            } elseif ($KeepMarker -and $item.Name -ceq ".gitkeep" -and $item.Length -eq 0) {
+                continue
+            }
+        }
+        $item.Delete()
+    }
+}
 
 function Restore-ProcessEnvironment {
     param([string]$Name, [AllowNull()][string]$Value)
@@ -39,6 +72,7 @@ function Get-FileSha256 {
 function Build-GNSSAgent {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
+        [string]$DestinationDirectory = $outputRoot,
         [string]$GOOS = "linux",
         [Parameter(Mandatory = $true)][string]$GOARCH,
         [string]$GOARM = "",
@@ -60,7 +94,7 @@ function Build-GNSSAgent {
         $env:GOARM64 = $GOARM64
         $env:GOMIPS = $GOMIPS
         $env:CGO_ENABLED = "0"
-        $destination = Join-Path $outputRoot $Name
+        $destination = Join-Path $DestinationDirectory $Name
         & $goExe build -trimpath -ldflags "-s -w -X gnssagent/internal/buildinfo.Target=$Target" `
             -o $destination ./cmd/gnssagent
         if ($LASTEXITCODE -ne 0) {
@@ -128,12 +162,27 @@ try {
 	Restore-ProcessEnvironment "GOARM64" $null
 	Restore-ProcessEnvironment "GOMIPS" $null
 	$env:CGO_ENABLED = "0"
+    if ($packageCcu) {
+        foreach ($path in $binRoot, $ccuOutput) {
+            $dir = [IO.Directory]::CreateDirectory($path)
+            if ($dir.FullName -ne $path -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Refusing to clean a linked output path: $path"
+            }
+        }
+        Clear-CcuOutput -Directory $ccuOutput -KeepMarker
+    }
     & $goExe test ./...
     if ($LASTEXITCODE -ne 0) {
         throw "GNSSAgent tests failed"
     }
 
-    Build-GNSSAgent -Name "GNSSAgent-CCU" -GOARCH "amd64" -Target "ccu"
+    Build-GNSSAgent -Name "GNSSAgent-CCU" -GOARCH "amd64" -Target "ccu" -DestinationDirectory $ccuOutput
+    if ($packageCcu) {
+        foreach ($script in $scripts) {
+            Copy-Item -LiteralPath $script.FullName -Destination $ccuOutput
+        }
+    }
+    if ($CcuOnly) { return }
     Build-GNSSAgent -Name "GNSSAgent-MultibandRadio" -GOARCH "arm64" -GOARM64 "v8.0" -Target "multiband-radio"
     Build-GNSSAgent -Name "GNSSAgent-MultibandHandheld" -GOARCH "arm" -GOARM "7" -Target "multiband-handheld"
     Build-GNSSAgent -Name "GNSSAgent-SmallRadio" -GOARCH "mipsle" -GOMIPS "hardfloat" -Target "small-radio"

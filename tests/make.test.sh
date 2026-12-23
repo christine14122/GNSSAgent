@@ -6,8 +6,12 @@ tmp_dir=$(mktemp -d)
 project_dir="$tmp_dir/project"
 make_dir="$project_dir/build/make"
 outside_dir="$tmp_dir/outside"
+ccu_source="$project_dir/build/dist/install/CCU"
+ccu_dir="$project_dir/bin/linux_x64"
 
-mkdir -p "$make_dir" "$outside_dir"
+mkdir -p "$make_dir" "$outside_dir" "$ccu_source"
+cp "$repo_dir/build/ccu_package.sh" "$project_dir/build/"
+cp "$repo_dir/build/dist/install/CCU/start.sh" "$repo_dir/build/dist/install/CCU/stop.sh" "$ccu_source/"
 for file in makefile makefile_CCU makefile_HF makefile_MultibandRadio makefile_MultibandHandheld makefile_SmallRadio; do
     cp "$repo_dir/build/make/$file" "$make_dir/$file"
 done
@@ -40,7 +44,9 @@ assert_target() {
     require_contains "$output" "gnssagent/internal/buildinfo.Target=$link_target" "$target dry run"
 }
 
-assert_target ccu '.go1.26.4-linux-amd64' 'GOOS=linux GOARCH=amd64' 'GNSSAgent-CCU' ccu
+assert_target ccu '.go1.26.4-linux-amd64' 'GOOS=linux GOARCH=amd64' "$ccu_dir/GNSSAgent-CCU" ccu
+require_contains "$output" 'ccu_package.sh" prepare' 'CCU dry run'
+require_contains "$output" 'ccu_package.sh" finish' 'CCU dry run'
 assert_target multiband-radio '.go1.26.4-linux-amd64' 'GOOS=linux GOARCH=arm64 GOARM64=v8.0' 'GNSSAgent-MultibandRadio' multiband-radio
 assert_target multiband-handheld '.go1.26.4-linux-amd64' 'GOOS=linux GOARCH=arm GOARM=7' 'GNSSAgent-MultibandHandheld' multiband-handheld
 assert_target small-radio '.go1.26.4-linux-amd64' 'GOOS=linux GOARCH=mipsle GOMIPS=hardfloat' 'GNSSAgent-SmallRadio' small-radio
@@ -70,6 +76,7 @@ for makefile in makefile makefile_CCU makefile_HF makefile_MultibandRadio makefi
     [ "$makefile" != makefile_MultibandRadio ] || continue
     make -f "$make_dir/$makefile" install >/dev/null
     [ ! -e "$project_dir/release" ] || fail "$makefile install changed the output directory"
+    [ ! -e "$ccu_dir" ] || fail "dry run or $makefile install created the CCU output directory"
 done
 
 # Installation reads the build output independently of the caller's directory.
@@ -78,14 +85,31 @@ printf 'multiband-radio artifact\n' > "$project_dir/release/GNSSAgent-MultibandR
 (cd "$tmp_dir/caller/work" && make -f "$make_dir/makefile_MultibandRadio" install)
 cmp "$project_dir/release/GNSSAgent-MultibandRadio" "$tmp_dir/Bin/GNSSAgent" || fail 'MultibandRadio install copied the wrong artifact'
 
-artifact_names='GNSSAgent-CCU GNSSAgent-MultibandRadio GNSSAgent-MultibandHandheld GNSSAgent-SmallRadio GNSSAgent-HF'
+artifact_names='GNSSAgent-MultibandRadio GNSSAgent-MultibandHandheld GNSSAgent-SmallRadio GNSSAgent-HF'
+ccu_names='GNSSAgent-CCU start.sh stop.sh'
 dist_dir="$project_dir/release"
 
 reset_artifacts() {
-    mkdir -p "$dist_dir"
+    mkdir -p "$dist_dir" "$ccu_dir"
+    : > "$ccu_dir/.gitkeep"
+    : > "$ccu_dir/keep-this"
+    for name in $ccu_names; do
+        : > "$ccu_dir/$name"
+    done
     for name in $artifact_names; do
         : > "$dist_dir/$name"
     done
+}
+
+check_ccu_clean() {
+    for name in $ccu_names; do
+        if [ "$1" = GNSSAgent-CCU ]; then
+            [ ! -e "$ccu_dir/$name" ] || fail "clean kept CCU $name"
+        else
+            [ -f "$ccu_dir/$name" ] || fail "clean removed unrelated CCU $name"
+        fi
+    done
+    [ -f "$ccu_dir/.gitkeep" ] && [ -f "$ccu_dir/keep-this" ] || fail 'clean removed unrelated files'
 }
 
 assert_wrapper_clean() {
@@ -93,6 +117,7 @@ assert_wrapper_clean() {
     removed=$2
     reset_artifacts
     make -f "$make_dir/$wrapper" clean >/dev/null
+    check_ccu_clean "$removed"
     for name in $artifact_names; do
         if [ "$name" = "$removed" ]; then
             [ ! -e "$dist_dir/$name" ] || fail "$wrapper clean kept $name"
@@ -110,9 +135,20 @@ assert_wrapper_clean makefile_HF GNSSAgent-HF
 
 reset_artifacts
 make -f "$make_dir/makefile" clean >/dev/null
+check_ccu_clean GNSSAgent-CCU
 for name in $artifact_names; do
     [ ! -e "$dist_dir/$name" ] || fail "primary clean kept $name"
 done
+
+# Fake builds must honor -o so packaging runs on a real fixture file.
+write_artifact='while [ "$#" -gt 1 ]; do
+    if [ "$1" = -o ]; then
+        echo fixture > "$2" && chmod +x "$2"
+        exit $?
+    fi
+    shift
+done
+exit 2'
 
 make_archive() {
     archive=$1
@@ -123,7 +159,8 @@ make_archive() {
         'case "$1" in' \
         "version) printf '%s\\n' 'go version $version linux/amd64' ;;" \
         'test) [ -z "${FAKE_EVENT_LOG:-}" ] || printf bundled-test\\n >> "$FAKE_EVENT_LOG"; sleep "${FAKE_TEST_SLEEP:-0}"; [ "${FAKE_TEST_FAIL:-0}" = 0 ] || exit 1 ;;' \
-        'build) [ -z "${FAKE_EVENT_LOG:-}" ] || printf bundled-build\\n >> "$FAKE_EVENT_LOG"; [ "${FAKE_BUILD_FAIL:-0}" = 0 ] || exit 1 ;;' \
+        'build) [ -z "${FAKE_EVENT_LOG:-}" ] || printf bundled-build\\n >> "$FAKE_EVENT_LOG"; [ "${FAKE_BUILD_FAIL:-0}" = 0 ] || exit 1' \
+        "$write_artifact" ';;' \
         '*) exit 0 ;;' \
         'esac' > "$stage/go/bin/go"
     chmod +x "$stage/go/bin/go"
@@ -140,7 +177,8 @@ make_system_go() {
         'case "$1" in' \
         "version) printf '%s\\n' 'go version $version linux/amd64' ;;" \
         'test) printf system-test\\n >> "${FAKE_SYSTEM_LOG:?}"; [ "${FAKE_SYSTEM_FAIL:-0}" = 0 ] ;;' \
-        'build) printf system-build\\n >> "${FAKE_SYSTEM_LOG:?}"; [ "${FAKE_SYSTEM_FAIL:-0}" = 0 ] ;;' \
+        'build) printf system-build\\n >> "${FAKE_SYSTEM_LOG:?}"; [ "${FAKE_SYSTEM_FAIL:-0}" = 0 ] || exit 1' \
+        "$write_artifact" ';;' \
         '*) exit 1 ;;' \
         'esac' > "$directory/go"
     chmod +x "$directory/go"
@@ -174,6 +212,23 @@ FAKE_SYSTEM_LOG="$system_log" FAKE_SYSTEM_FAIL=0 \
     GO126_ARCHIVE="$tmp_dir/not-needed.tar.gz" test
 [ "$(grep -c '^system-test$' "$system_log")" = 1 ] || fail 'system Go success did not run exactly once'
 
+check_ccu_package() {
+    [ -f "$ccu_dir/.gitkeep" ] || fail 'CCU build removed .gitkeep'
+    [ "$(cat "$ccu_dir/GNSSAgent-CCU")" = fixture ] || fail 'missing CCU binary'
+    for script in start.sh stop.sh; do
+        cmp "$ccu_source/$script" "$ccu_dir/$script" || fail "wrong CCU $script"
+        [ -x "$ccu_dir/$script" ] || fail "$script is not executable"
+    done
+    [ "$(find "$ccu_dir" -mindepth 1 | wc -l)" -eq 4 ] || fail 'unexpected files in CCU package'
+    [ ! -e "$dist_dir/GNSSAgent-CCU" ] || fail 'CCU still writes to release'
+}
+
+echo metadata > "$ccu_source/teds_meta.yaml"
+FAKE_SYSTEM_LOG="$system_log" make -f "$make_dir/makefile_CCU" SYSTEM_GO="$system_bin/go"
+check_ccu_package
+mkdir "$ccu_dir/old"
+echo saved > "$dist_dir/GNSSAgent-SmallRadio"
+echo stale > "$ccu_dir/.stale"
 : > "$system_log"
 : > "$bundled_log"
 if FAKE_SYSTEM_LOG="$system_log" FAKE_SYSTEM_FAIL=1 FAKE_EVENT_LOG="$bundled_log" \
@@ -183,6 +238,8 @@ fi
 [ "$(grep -c '^system-build$' "$system_log")" = 1 ] || fail 'system Go failure was not attempted once'
 [ ! -s "$bundled_log" ] || fail 'failed system Go build retried with bundled Go'
 [ ! -e "$tmp_dir/fallback126" ] || fail 'failed system Go build prepared bundled Go'
+[ -f "$ccu_dir/.gitkeep" ] && [ "$(find "$ccu_dir" -mindepth 1 | wc -l)" -eq 1 ] || fail 'failed CCU build left stale files'
+[ "$(cat "$dist_dir/GNSSAgent-SmallRadio")" = saved ] || fail 'CCU build affected other devices'
 
 : > "$system_log"
 : > "$bundled_log"
@@ -196,6 +253,7 @@ fi
 : > "$bundled_log"
 FAKE_EVENT_LOG="$bundled_log" run_make "$tmp_dir/no-system126" "$tmp_dir/no-system123" SYSTEM_GO= ccu
 [ "$(grep -c '^bundled-build$' "$bundled_log")" = 1 ] || fail 'missing system Go did not use bundled Go'
+check_ccu_package
 
 : > "$system_log"
 : > "$bundled_log"
@@ -239,6 +297,7 @@ FAKE_EVENT_LOG="$bundled_log" run_make "$tmp_dir/hf-no-system126" "$tmp_dir/hf-n
 : > "$system_log"
 FAKE_SYSTEM_LOG="$system_log" make -n -f "$make_dir/makefile" SYSTEM_GO="$system_bin/go" ccu >/dev/null
 [ ! -s "$system_log" ] || fail 'make -n executed a Go command'
+check_ccu_package
 
 missing_archive="$tmp_dir/missing-go126.tar.gz"
 missing_root="$tmp_dir/missing-go126"
@@ -346,7 +405,7 @@ wait "$second_pid"
 [ -f "$concurrent_root/.complete" ] || fail 'concurrent preparation did not complete'
 
 event_log="$tmp_dir/events.log"
-if FAKE_EVENT_LOG="$event_log" FAKE_TEST_SLEEP=1 FAKE_TEST_FAIL=1 run_make "$tmp_dir/barrier126" "$tmp_dir/barrier123" -j 2 all >/dev/null 2>&1; then
+if FAKE_EVENT_LOG="$event_log" FAKE_TEST_SLEEP=1 FAKE_TEST_FAIL=1 run_make "$tmp_dir/barrier126" "$tmp_dir/barrier123" SYSTEM_GO= -j 2 all >/dev/null 2>&1; then
     fail 'all accepted a failing test'
 fi
 if [ -f "$event_log" ] && grep -q '^bundled-build$' "$event_log"; then

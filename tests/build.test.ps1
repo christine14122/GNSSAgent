@@ -9,6 +9,7 @@ $primaryMakefile = Join-Path $makeDirectory "makefile"
 foreach ($path in @(
     $mainScript,
     $hfScript,
+    (Join-Path $projectRoot "build\build_linux.bat"),
     (Join-Path $powerShellDirectory "build.bat"),
     $primaryMakefile,
     (Join-Path $makeDirectory "makefile_CCU"),

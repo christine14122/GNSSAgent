@@ -2,12 +2,11 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 CCU="$ROOT/build/dist/install/CCU"
-for script in launch run service-config servicectl start stop; do
-    sh -n "$CCU/$script.sh"
+for name in start stop; do
+    sh -n "$CCU/$name.sh"
+    grep -qx "BINARY='GNSSAgent-CCU'" "$CCU/$name.sh"
 done
-grep -qx "BINARY='GNSSAgent-CCU'" "$CCU/service-config.sh"
-grep -qx "ELF_MACHINE='3e00'" "$CCU/service-config.sh"
-grep -qx "PID_NAME='gnssagent.pid'" "$CCU/service-config.sh"
+[ "$(find "$CCU" -type f | wc -l)" -eq 3 ]
 grep -qx 'service_name: GNSSAgent' "$CCU/teds_meta.yaml"
 grep -qx 'process_name: "GNSSAgent-CCU"' "$CCU/teds_meta.yaml"
 grep -Eq '^[[:space:]]+start: start\.sh$' "$CCU/teds_meta.yaml"
@@ -16,71 +15,103 @@ for field in 'priority: 130' 'start_priority: 30' 'start_delay_ms: 0' 'enabled: 
              '  port: 18023' '  path: /gnssagent/'; do
     grep -Fqx "$field" "$CCU/teds_meta.yaml"
 done
-echo "PASS: CCU control scripts and Scheduler metadata"
 
 case "${1:-}" in
-    '') exit 0 ;;
+    '') ;;
     --lifecycle) [ "$(uname -s)" = Linux ] || { echo 'Lifecycle test requires Linux' >&2; exit 1; } ;;
     *) echo "Usage: sh $0 [--lifecycle]" >&2; exit 2 ;;
 esac
 
-# Use a private executable path for /proc identity checks. No real GNSS or network access.
-WORK=$(mktemp -d /tmp/gnssagent-ccu.XXXXXX)
-SERVICE="$WORK/GNSSAgent"
+WORK=$(mktemp -d)
+WORK=$(CDPATH= cd -- "$WORK" && pwd -P)
+SERVICE="$WORK/GNSS resources"
+PROGRAM="$SERVICE/GNSSAgent-CCU"
+LOG="$WORK/Logs/GNSSAgent/gnssagent.log"
 mkdir "$SERVICE"
+cp "$CCU/start.sh" "$CCU/stop.sh" "$SERVICE/"
 cleanup() {
-    if [ -x "$SERVICE/GNSSAgent-CCU" ]; then
+    if [ -s "$WORK/stub.go" ] && [ -x "$PROGRAM" ]; then
         sh "$SERVICE/stop.sh" || return 1
     fi
-    rm -f "$SERVICE"/*.sh "$SERVICE/GNSSAgent-CCU" "$SERVICE/gnssagent.pid.lock" \
-        "$WORK/Logs/GNSSAgent/gnssagent.log" "$WORK/stub.go"
-    rmdir "$WORK/Logs/GNSSAgent" "$WORK/Logs" "$SERVICE" "$WORK" 2>/dev/null || true
+    if [ -d "$LOG" ]; then rmdir "$LOG"; fi
+    rm -f "$SERVICE/start.sh" "$SERVICE/stop.sh" "$PROGRAM" "$SERVICE/gnssagent.pid" \
+        "$LOG" "$WORK/stub.go"
+    rmdir "$WORK/Logs/GNSSAgent" "$WORK/Logs" "$SERVICE" "$WORK" 2>/dev/null || :
 }
-trap cleanup 0
-cp "$CCU"/*.sh "$SERVICE/"
+trap cleanup EXIT
+if sh "$SERVICE/start.sh" 2>/dev/null; then echo "Accepted missing program"; exit 1; fi
+for name in start stop; do
+    if sh "$SERVICE/$name.sh" extra 2>/dev/null; then exit 1; else [ "$?" -eq 2 ]; fi
+done
+
+wait_for_log() {
+    n=0
+    until grep -q "^$1" "$LOG" 2>/dev/null; do
+        [ "$n" -lt 50 ] || { echo "Missing log: $1" >&2; exit 1; }
+        sleep 0.1
+        n=$((n + 1))
+    done
+}
+
+# A child that exits during initialization is diagnosed by Scheduler after handoff.
+cat > "$PROGRAM" <<'EOF'
+#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = --log-file ] || exit 2
+printf 'handoff\n' > "$2"
+exit 1
+EOF
+chmod +x "$PROGRAM"
+mkdir -p "$LOG"
+if sh "$SERVICE/start.sh" 2>/dev/null; then echo "Accepted a directory as log file"; exit 1; fi
+rmdir "$LOG"
+sh "$SERVICE/start.sh"
+wait_for_log handoff
+[ ! -e "$SERVICE/gnssagent.pid" ] && [ ! -e "$SERVICE/gnssagent.pid.lock" ] || exit 1
+[ ! -e "$SERVICE/gnssagent.pid.systemd" ]
+echo "PASS: CCU Scheduler metadata, background launch and --log-file"
+[ "${1:-}" = --lifecycle ] || exit 0
+
+# Use a private Linux executable, with no traffic or access to real GNSS hardware.
 cat > "$WORK/stub.go" <<'EOF'
 package main
 
 import (
+    "fmt"
     "os"
-    "time"
+    "os/signal"
+    "syscall"
 )
 
 func main() {
-    if len(os.Args) != 3 || os.Args[1] != "--log-file" {
-        os.Exit(1)
-    }
-    if err := os.WriteFile(os.Args[2], []byte("started"), 0600); err != nil {
-        panic(err)
-    }
-    for { time.Sleep(time.Hour) }
+    if len(os.Args) != 3 || os.Args[1] != "--log-file" { os.Exit(1) }
+    term := make(chan os.Signal, 1)
+    signal.Notify(term, syscall.SIGTERM)
+    log, err := os.Create(os.Args[2])
+    if err != nil { panic(err) }
+    defer log.Close()
+    fmt.Fprintln(log, "started", os.Getpid())
+    <-term
+    fmt.Fprintln(log, "stopped")
 }
 EOF
-GOWORK=off GO111MODULE=off CGO_ENABLED=0 go build -o "$SERVICE/GNSSAgent-CCU" "$WORK/stub.go"
-sh "$SERVICE/start.sh"
-test -s "$WORK/Logs/GNSSAgent/gnssagent.log"
-PID="$SERVICE/gnssagent.pid"
-FIRST=$(cat "$PID")
-test -n "$FIRST"
-sh "$SERVICE/run.sh"
-[ "$(cat "$PID")" = "$FIRST" ]
-sh "$SERVICE/servicectl.sh" status
-
-# The controller recovers the live process by executable path and start time.
-for record in '' "${FIRST%% *} 1 00000000-0000-0000-0000-000000000000" "${FIRST%% *} 1"; do
-    printf '%s\n' "$record" > "$PID"
+GOWORK=off GO111MODULE=off CGO_ENABLED=0 go build -o "$PROGRAM" "$WORK/stub.go"
+for mode in normal legacy; do
+    : > "$LOG"
     sh "$SERVICE/start.sh"
-    [ "$(cat "$PID")" = "$FIRST" ]
+    wait_for_log started
+    pid=$(awk '/^started / {print $2; exit}' "$LOG")
+    [ "$(readlink "/proc/$pid/exe")" = "$PROGRAM" ]
+    for fd in 0 1 2; do [ "$(readlink "/proc/$pid/fd/$fd")" = /dev/null ]; done
+    if [ "$mode" = normal ]; then
+        kill -TERM "$pid"
+    else
+        printf '%s 1\n' "$pid" > "$SERVICE/gnssagent.pid"
+        if sh "$SERVICE/stop.sh"; then echo "Accepted stale PID stamp"; exit 1; fi
+        printf '%s\n' "$$" > "$SERVICE/gnssagent.pid"
+        sh "$SERVICE/stop.sh"
+        [ "$(cat "$SERVICE/gnssagent.pid")" = "$$" ]
+    fi
+    wait_for_log stopped
+    sh "$SERVICE/stop.sh"
 done
-rm -f "$PID"
-sh "$SERVICE/start.sh"
-[ "$(cat "$PID")" = "$FIRST" ]
-sh "$SERVICE/servicectl.sh" restart
-[ "$(cat "$PID")" != "$FIRST" ]
-
-# A stale record pointing at this shell must never make the shell a stop target.
-printf '%s 1\n' "$$" > "$PID"
-sh "$SERVICE/stop.sh"
-if sh "$SERVICE/servicectl.sh" status; then exit 1; else [ "$?" -eq 3 ]; fi
-[ ! -e "$PID" ]
-echo "PASS: CCU duplicate start, PID recovery, restart and stop"
+echo "PASS: Scheduler SIGTERM and legacy migration"

@@ -90,9 +90,10 @@ test:
 
 build: ccu multiband-radio multiband-handheld small-radio hf
 
-ccu: | $(DIST_DIR)
-
-	$(call RUN_WITH_GO126_ONCE,CGO_ENABLED=0 GOOS=linux GOARCH=amd64,build $(BUILD_FLAGS) -ldflags "$(LINK_FLAGS) -X gnssagent/internal/buildinfo.Target=ccu" -o "$(DIST_DIR)/GNSSAgent-CCU" $(MAIN_PACKAGE))
+ccu:
+	sh "$(PROJECT_ROOT)/build/ccu_package.sh" prepare
+	$(call RUN_WITH_GO126_ONCE,CGO_ENABLED=0 GOOS=linux GOARCH=amd64,build $(BUILD_FLAGS) -ldflags "$(LINK_FLAGS) -X gnssagent/internal/buildinfo.Target=ccu" -o "$(PROJECT_ROOT)/bin/linux_x64/GNSSAgent-CCU" $(MAIN_PACKAGE))
+	sh "$(PROJECT_ROOT)/build/ccu_package.sh" finish
 
 multiband-radio: | $(DIST_DIR)
 
@@ -134,7 +135,7 @@ install:
 
 clean:
 
-	rm -f "$(DIST_DIR)/GNSSAgent-CCU"
+	sh "$(PROJECT_ROOT)/build/ccu_package.sh" clean
 
 	rm -f "$(DIST_DIR)/GNSSAgent-MultibandRadio"
 
